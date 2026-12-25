@@ -193,4 +193,60 @@ final class PermanentPortfolioTests: XCTestCase {
         XCTAssertTrue(prompt.contains("TIPS"))
         XCTAssertTrue(prompt.contains("¥7,200.00"))
     }
+
+    /// 测试桌面端硬件画像对不同内存规格 Mac 的大模型适配等级判断（8GB / 16GB / 64GB）
+    func testDeviceHardwareCompatibilityAssessment() {
+        let qwen4Spec = ManagedLLMModelSpec.curatedCatalog.first(where: { $0.id == "qwen4-35b-a3b-q4_k_m" })!
+        let qwen35_4B = ManagedLLMModelSpec.curatedCatalog.first(where: { $0.id == "qwen3.5-4b-q4_k_m" })!
+
+        // 1. 64 GB Apple M4 Pro (Metal 可用显存约 48 GB，剩余磁盘 400 GB)
+        let m4Pro64 = DeviceHardwareProfile(
+            chipName: "Apple M4 Pro",
+            isAppleSilicon: true,
+            totalCPUCores: 12,
+            performanceCPUCores: 8,
+            totalRAMGB: 64,
+            metalGPUName: "Apple M4 Pro",
+            metalMaxWorkingSetGB: 48,
+            availableDiskGB: 400,
+            estimatedMemoryBandwidthGBs: 273
+        )
+        let qwen4On64 = m4Pro64.assess(spec: qwen4Spec)
+        XCTAssertEqual(qwen4On64.tier, .optimal)
+        XCTAssertTrue(qwen4On64.tier.isSmoothlyRunnable)
+        XCTAssertTrue(qwen4On64.estimatedSpeedLabel.contains("极速"))
+
+        // 2. 8 GB Apple M1 (Metal 可用显存约 5.6 GB)
+        let m1_8 = DeviceHardwareProfile(
+            chipName: "Apple M1",
+            isAppleSilicon: true,
+            totalCPUCores: 8,
+            performanceCPUCores: 4,
+            totalRAMGB: 8,
+            metalGPUName: "Apple M1",
+            metalMaxWorkingSetGB: 5.6,
+            availableDiskGB: 120,
+            estimatedMemoryBandwidthGBs: 100
+        )
+        // 21.5 GB 的 Qwen4-35B-A3B 在 8GB Mac 上必须判为硬件不兼容
+        XCTAssertEqual(m1_8.assess(spec: qwen4Spec).tier, .incompatible)
+        // 2.74 GB 的 Qwen3.5-4B 在 8GB Mac 上可流畅运行
+        XCTAssertTrue(m1_8.assess(spec: qwen35_4B).tier.isSmoothlyRunnable)
+
+        // 3. 磁盘空间不足拦截测试（仅剩 5 GB 磁盘时下载 21.5 GB 模型）
+        let lowDiskMac = DeviceHardwareProfile(
+            chipName: "Apple M4 Pro",
+            isAppleSilicon: true,
+            totalCPUCores: 12,
+            performanceCPUCores: 8,
+            totalRAMGB: 64,
+            metalGPUName: "Apple M4 Pro",
+            metalMaxWorkingSetGB: 48,
+            availableDiskGB: 5,
+            estimatedMemoryBandwidthGBs: 273
+        )
+        let lowDiskEval = lowDiskMac.assess(spec: qwen4Spec, isAlreadyDownloaded: false)
+        XCTAssertEqual(lowDiskEval.tier, .incompatible)
+        XCTAssertFalse(lowDiskEval.hasEnoughDiskSpace)
+    }
 }

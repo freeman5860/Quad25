@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// 开源大模型下载（支持断点续传与镜像切换）与本地 llama.cpp Metal 一键部署管理器
+/// 开源大模型下载（支持断点续传、镜像切换、HuggingFace Hub 实时搜索与精确文件名自动解析）与本地 llama.cpp Metal 一键部署管理器
 @MainActor
 @Observable
 public final class LocalLLMDeploymentManager {
@@ -10,11 +10,20 @@ public final class LocalLLMDeploymentManager {
 
     public private(set) var detectedServerBinaryPath: String?
     public private(set) var detectedBrewPath: String?
+    public private(set) var hardwareProfile: DeviceHardwareProfile
+    public var hostUnifiedMemoryGB: Int { hardwareProfile.totalRAMRoundedGB }
     public private(set) var downloadedFileNames: Set<String> = []
     public private(set) var activeDownloads: [String: ModelDownloadProgress] = [:]
     public private(set) var downloadErrors: [String: String] = [:]
     public private(set) var deploymentState: LocalServerDeploymentState = .stopped
     public private(set) var serverLogs: [String] = []
+
+    // 在线 Hugging Face / hf-mirror GGUF 模型实时检索状态
+    public private(set) var isSearchingHub: Bool = false
+    public private(set) var hubSearchResults: [HubModelSearchResult] = []
+    public private(set) var hubSearchError: String?
+    public private(set) var loadingFilesForRepoIDs: Set<String> = []
+    public private(set) var hubRepoFiles: [String: [HubGGUFFileItem]] = [:]
 
     private var downloadTasks: [String: Task<Void, Never>] = [:]
     private var serverProcess: Process?
@@ -31,8 +40,8 @@ public final class LocalLLMDeploymentManager {
         }
         self.modelsDirectoryURL = root.appendingPathComponent("Models", isDirectory: true)
         self.runtimeDirectoryURL = root.appendingPathComponent("Runtime", isDirectory: true)
-
         try? FileManager.default.createDirectory(at: modelsDirectoryURL, withIntermediateDirectories: true)
+        self.hardwareProfile = DeviceHardwareProfile.detectCurrentMac(modelsDirectoryURL: modelsDirectoryURL)
         refreshEnvironmentAndModels()
     }
 
@@ -41,6 +50,7 @@ public final class LocalLLMDeploymentManager {
     public func refreshEnvironmentAndModels() {
         detectedServerBinaryPath = Self.locateLlamaServerBinary(runtimeDirectoryURL: runtimeDirectoryURL)
         detectedBrewPath = Self.locateHomebrewBinary()
+        hardwareProfile = DeviceHardwareProfile.detectCurrentMac(modelsDirectoryURL: modelsDirectoryURL)
 
         var files: Set<String> = []
         if let items = try? FileManager.default.contentsOfDirectory(atPath: modelsDirectoryURL.path) {
@@ -75,16 +85,52 @@ public final class LocalLLMDeploymentManager {
         return nil
     }
 
+    /// 匹配已下载的本地模型文件（兼容原文件名或自动解析后的同系列量化变体名）
+    public func resolvedLocalModelURL(for spec: ManagedLLMModelSpec) -> URL? {
+        let exact = modelsDirectoryURL.appendingPathComponent(spec.fileName)
+        if FileManager.default.fileExists(atPath: exact.path) {
+            return exact
+        }
+        let stemPrefix = spec.fileName
+            .replacingOccurrences(of: "-Q4_K_M.gguf", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: ".gguf", with: "", options: .caseInsensitive)
+            .lowercased()
+        if let matched = downloadedFileNames.first(where: { name in
+            let lower = name.lowercased()
+            return lower.hasPrefix(stemPrefix) && !lower.contains("mmproj") && !lower.contains("dflash")
+        }) {
+            let url = modelsDirectoryURL.appendingPathComponent(matched)
+            if FileManager.default.fileExists(atPath: url.path) {
+                return url
+            }
+        }
+        return nil
+    }
+
     public func localModelURL(for spec: ManagedLLMModelSpec) -> URL {
-        modelsDirectoryURL.appendingPathComponent(spec.fileName)
+        resolvedLocalModelURL(for: spec) ?? modelsDirectoryURL.appendingPathComponent(spec.fileName)
     }
 
     public func isModelDownloaded(_ spec: ManagedLLMModelSpec) -> Bool {
-        downloadedFileNames.contains(spec.fileName) &&
-        FileManager.default.fileExists(atPath: localModelURL(for: spec).path)
+        resolvedLocalModelURL(for: spec) != nil
     }
 
-    /// 获取目录下全部可用 .gguf 文件列表（含用户自定义下载或导入的模型）
+    public func isFileDownloaded(fileName: String) -> Bool {
+        downloadedFileNames.contains(fileName) &&
+        FileManager.default.fileExists(atPath: modelsDirectoryURL.appendingPathComponent(fileName).path)
+    }
+
+    /// 评估精选模型与当前 Mac 硬件（芯片 / Metal 显存上限 / 磁盘空间）的适配等级
+    public func assessCompatibility(for spec: ManagedLLMModelSpec) -> ModelCompatibilityAssessment {
+        hardwareProfile.assess(spec: spec, isAlreadyDownloaded: isModelDownloaded(spec))
+    }
+
+    /// 评估全网搜索到的任意 .gguf 文件与当前 Mac 硬件的适配等级
+    public func assessCompatibility(for hubFile: HubGGUFFileItem) -> ModelCompatibilityAssessment {
+        hardwareProfile.assess(hubFile: hubFile, isAlreadyDownloaded: isFileDownloaded(fileName: hubFile.fileName))
+    }
+
+    /// 获取目录下全部可用 .gguf 文件列表（含精选、在线检索下载及本地导入的模型）
     public func allLocalGGUFFiles() -> [URL] {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: modelsDirectoryURL,
@@ -94,20 +140,180 @@ public final class LocalLLMDeploymentManager {
             return []
         }
         return urls
-            .filter { $0.pathExtension.lowercased() == "gguf" }
+            .filter { url in
+                let lower = url.lastPathComponent.lowercased()
+                return lower.hasSuffix(".gguf") && !lower.contains("mmproj") && !lower.contains("dflash")
+            }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
     public func partialBytesOnDisk(for spec: ManagedLLMModelSpec) -> Int64 {
         let partURL = modelsDirectoryURL.appendingPathComponent("\(spec.fileName).part")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
-              let size = attrs[.size] as? Int64 else {
-            return 0
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
+           let size = attrs[.size] as? Int64 {
+            return size
         }
-        return size
+        return 0
     }
 
-    // MARK: - 一键安装本地推理引擎 (llama.cpp)
+    // MARK: - Hugging Face / hf-mirror 在线模型库实时搜索
+
+    public func searchHubModels(query: String, mirror: ModelDownloadMirror) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        isSearchingHub = true
+        hubSearchError = nil
+        defer { isSearchingHub = false }
+
+        let fallbackMirror: ModelDownloadMirror = (mirror == .hfMirror) ? .huggingFaceOfficial : .hfMirror
+        do {
+            let results = try await Self.fetchHubSearchResults(query: trimmed, mirror: mirror)
+            hubSearchResults = results
+            if results.isEmpty {
+                hubSearchError = "未检索到包含「\(trimmed)」的 GGUF 开源仓库，可尝试更换关键词（如 Qwen4、Muse-Glimmer、Qwen3.5、Gemma-4）。"
+            }
+        } catch {
+            do {
+                let results = try await Self.fetchHubSearchResults(query: trimmed, mirror: fallbackMirror)
+                hubSearchResults = results
+                if results.isEmpty {
+                    hubSearchError = "未检索到包含「\(trimmed)」的 GGUF 开源仓库。"
+                }
+            } catch {
+                hubSearchError = "在线检索失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func loadHubGGUFFiles(for repoID: String, mirror: ModelDownloadMirror) async {
+        guard !loadingFilesForRepoIDs.contains(repoID) else { return }
+        loadingFilesForRepoIDs.insert(repoID)
+        defer { loadingFilesForRepoIDs.remove(repoID) }
+
+        let fallbackMirror: ModelDownloadMirror = (mirror == .hfMirror) ? .huggingFaceOfficial : .hfMirror
+        if let files = try? await Self.fetchRepoGGUFFiles(repoID: repoID, mirror: mirror), !files.isEmpty {
+            hubRepoFiles[repoID] = files
+            return
+        }
+        if let files = try? await Self.fetchRepoGGUFFiles(repoID: repoID, mirror: fallbackMirror) {
+            hubRepoFiles[repoID] = files
+        }
+    }
+
+    public func startHubFileDownload(file: HubGGUFFileItem, mirror: ModelDownloadMirror) {
+        let taskID = "hub:\(file.fileName)"
+        guard downloadTasks[taskID] == nil else { return }
+
+        let encodedPath = file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.path
+        let fallbackMirror: ModelDownloadMirror = (mirror == .hfMirror) ? .huggingFaceOfficial : .hfMirror
+        guard let primaryURL = URL(string: "\(mirror.baseHost)/\(file.repoID)/resolve/main/\(encodedPath)?download=true") else {
+            downloadErrors[taskID] = "无效的远端文件路径"
+            return
+        }
+        let fallbackURL = URL(string: "\(fallbackMirror.baseHost)/\(file.repoID)/resolve/main/\(encodedPath)?download=true")
+        startFileDownload(
+            taskID: taskID,
+            remoteURL: primaryURL,
+            destinationFileName: file.fileName,
+            fallbackURL: fallbackURL
+        )
+    }
+
+    nonisolated private static func fetchHubSearchResults(query: String, mirror: ModelDownloadMirror) async throws -> [HubModelSearchResult] {
+        var components = URLComponents(string: "\(mirror.baseHost)/api/models")!
+        components.queryItems = [
+            URLQueryItem(name: "search", value: query),
+            URLQueryItem(name: "filter", value: "gguf"),
+            URLQueryItem(name: "sort", value: "downloads"),
+            URLQueryItem(name: "direction", value: "-1"),
+            URLQueryItem(name: "limit", value: "12")
+        ]
+        guard let url = components.url else { return [] }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Quad25/1.0 (macOS; Apple Silicon)", forHTTPHeaderField: "User-Agent")
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw DownloadFailure(message: "Hub 搜索接口暂不可达")
+        }
+
+        guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+
+        return array.compactMap { item in
+            guard let id = item["id"] as? String else { return nil }
+            let downloads = item["downloads"] as? Int ?? 0
+            let likes = item["likes"] as? Int ?? 0
+            let lastMod = item["lastModified"] as? String
+            return HubModelSearchResult(id: id, downloads: downloads, likes: likes, lastModified: lastMod)
+        }
+    }
+
+    nonisolated private static func fetchRepoGGUFFiles(repoID: String, mirror: ModelDownloadMirror) async throws -> [HubGGUFFileItem] {
+        guard let url = URL(string: "\(mirror.baseHost)/api/models/\(repoID)/tree/main?recursive=true") else {
+            return []
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Quad25/1.0 (macOS; Apple Silicon)", forHTTPHeaderField: "User-Agent")
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw DownloadFailure(message: "读取仓库文件树失败")
+        }
+
+        guard let array = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+
+        var items: [HubGGUFFileItem] = []
+        for entry in array {
+            guard let path = entry["path"] as? String else { continue }
+            let lower = path.lowercased()
+            guard lower.hasSuffix(".gguf") else { continue }
+            // 过滤视觉 projector、投机解码草稿头以及多分片权重（当前单文件一键部署优先单文件 .gguf）
+            if lower.contains("mmproj") || lower.contains("dflash") || lower.contains("-of-000") {
+                continue
+            }
+            var sizeBytes: Int64 = 0
+            if let lfs = entry["lfs"] as? [String: Any], let lfsSize = lfs["size"] as? Int64 {
+                sizeBytes = lfsSize
+            } else if let lfs = entry["lfs"] as? [String: Any], let lfsNum = lfs["size"] as? NSNumber {
+                sizeBytes = lfsNum.int64Value
+            } else if let s = entry["size"] as? Int64 {
+                sizeBytes = s
+            } else if let sNum = entry["size"] as? NSNumber {
+                sizeBytes = sNum.int64Value
+            }
+            items.append(HubGGUFFileItem(repoID: repoID, path: path, sizeBytes: sizeBytes))
+        }
+
+        // 将 Q4_K_M / UD-Q4_K_M 排在最前面，其余按体积升序
+        return items.sorted { a, b in
+            let scoreA = Self.quantPreferenceScore(fileName: a.fileName)
+            let scoreB = Self.quantPreferenceScore(fileName: b.fileName)
+            if scoreA != scoreB { return scoreA > scoreB }
+            return a.sizeBytes < b.sizeBytes
+        }
+    }
+
+    nonisolated private static func quantPreferenceScore(fileName: String) -> Int {
+        let up = fileName.uppercased()
+        if up.contains("UD-Q4_K_M") { return 100 }
+        if up.contains("Q4_K_M") { return 95 }
+        if up.contains("UD-Q4_K_XL") { return 90 }
+        if up.contains("Q4_K_S") || up.contains("IQ4_XS") || up.contains("INT4") { return 80 }
+        if up.contains("Q5_K_M") { return 70 }
+        if up.contains("Q8_0") { return 60 }
+        return 30
+    }
+
+    // MARK: - 一键安装 / 升级本地推理引擎 (llama.cpp)
 
     public func installLlamaCppRuntimeViaHomebrew() async {
         refreshEnvironmentAndModels()
@@ -120,13 +326,43 @@ public final class LocalLLMDeploymentManager {
             return
         }
 
-        deploymentState = .installingRuntime(status: "正在通过 Homebrew 安装 llama.cpp 引擎...")
+        deploymentState = .installingRuntime(status: "正在通过 Homebrew 安装最新版 llama.cpp 引擎...")
         appendLog("▶ 开始执行：\(brewPath) install llama.cpp")
 
-        let exitCode = await Task.detached { () -> Int32 in
+        let exitCode = await runBrewCommand(brewPath: brewPath, args: ["install", "llama.cpp"])
+        refreshEnvironmentAndModels()
+        if exitCode == 0, let bin = detectedServerBinaryPath {
+            deploymentState = .stopped
+            appendLog("✅ llama.cpp Metal 推理引擎安装成功：\(bin)")
+        } else {
+            deploymentState = .failed(message: "llama.cpp 自动安装未完成（退出码 \(exitCode)），请查看日志面板。")
+        }
+    }
+
+    /// 升级本地 llama.cpp 到最新版以支持最新发布的 2026 模型架构（如 Qwen4 / Muse / Gemma 4）
+    public func upgradeLlamaCppRuntimeViaHomebrew() async {
+        guard let brewPath = detectedBrewPath else {
+            appendLog("⚠️ 未检测到 Homebrew，无法自动升级 llama.cpp。")
+            return
+        }
+        stopServer()
+        deploymentState = .installingRuntime(status: "正在通过 Homebrew 升级 llama.cpp 至最新版...")
+        appendLog("▶ 开始执行：\(brewPath) upgrade llama.cpp")
+        let exitCode = await runBrewCommand(brewPath: brewPath, args: ["upgrade", "llama.cpp"])
+        refreshEnvironmentAndModels()
+        deploymentState = .stopped
+        if exitCode == 0 {
+            appendLog("✅ llama.cpp 已更新至最新版本！")
+        } else {
+            appendLog("ℹ️ brew upgrade 结束（退出码 \(exitCode)），若已是最新则无需操作。")
+        }
+    }
+
+    private func runBrewCommand(brewPath: String, args: [String]) async -> Int32 {
+        await Task.detached { () -> Int32 in
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: brewPath)
-            proc.arguments = ["install", "llama.cpp"]
+            proc.arguments = args
             let pipe = Pipe()
             proc.standardOutput = pipe
             proc.standardError = pipe
@@ -147,35 +383,81 @@ public final class LocalLLMDeploymentManager {
                 return proc.terminationStatus
             } catch {
                 await MainActor.run {
-                    self.appendLog("❌ 启动安装进程失败：\(error.localizedDescription)")
+                    self.appendLog("❌ 执行 brew 命令失败：\(error.localizedDescription)")
                 }
                 return -1
             }
         }.value
-
-        refreshEnvironmentAndModels()
-        if exitCode == 0, let bin = detectedServerBinaryPath {
-            deploymentState = .stopped
-            appendLog("✅ llama.cpp Metal 推理引擎安装成功：\(bin)")
-        } else {
-            deploymentState = .failed(message: "llama.cpp 自动安装未完成（退出码 \(exitCode)），请查看日志面板。")
-        }
     }
 
-    // MARK: - 开源 GGUF 模型断点续传下载器
+    // MARK: - 开源 GGUF 模型智能解析 + 断点续传下载器
 
     public func startDownload(spec: ManagedLLMModelSpec, mirror: ModelDownloadMirror) {
         guard downloadTasks[spec.id] == nil else { return }
-        guard let remoteURL = spec.downloadURL(using: mirror) else {
-            downloadErrors[spec.id] = "无效的模型下载链接"
-            return
-        }
-        startFileDownload(
-            taskID: spec.id,
-            remoteURL: remoteURL,
-            destinationFileName: spec.fileName,
-            fallbackURL: mirror == .hfMirror ? spec.downloadURL(using: .huggingFaceOfficial) : spec.downloadURL(using: .hfMirror)
+        downloadErrors.removeValue(forKey: spec.id)
+
+        // 预先占位进度条，避免在解析仓库文件树期间界面无反馈
+        activeDownloads[spec.id] = ModelDownloadProgress(
+            modelID: spec.id,
+            downloadedBytes: partialBytesOnDisk(for: spec),
+            totalBytes: 0,
+            speedBytesPerSec: 0
         )
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            self.appendLog("🔍 正在校验 \(spec.displayName) 在线仓库精确 GGUF 文件名...")
+
+            let fallbackMirror: ModelDownloadMirror = (mirror == .hfMirror) ? .huggingFaceOfficial : .hfMirror
+            var resolvedRepo = spec.repoID
+            var resolvedPath = spec.fileName
+            var resolvedFileName = spec.fileName
+
+            let candidateRepos = [spec.repoID] + spec.fallbackRepoIDs
+            var foundExactOnHub = false
+            for repo in candidateRepos {
+                if Task.isCancelled { return }
+                var files = (try? await Self.fetchRepoGGUFFiles(repoID: repo, mirror: mirror)) ?? []
+                if files.isEmpty {
+                    files = (try? await Self.fetchRepoGGUFFiles(repoID: repo, mirror: fallbackMirror)) ?? []
+                }
+                if let exactMatch = files.first(where: { $0.fileName.caseInsensitiveCompare(spec.fileName) == .orderedSame }) {
+                    resolvedRepo = repo
+                    resolvedPath = exactMatch.path
+                    resolvedFileName = exactMatch.fileName
+                    foundExactOnHub = true
+                    break
+                } else if let bestQuant = files.first {
+                    resolvedRepo = repo
+                    resolvedPath = bestQuant.path
+                    resolvedFileName = bestQuant.fileName
+                    foundExactOnHub = true
+                    break
+                }
+            }
+
+            if Task.isCancelled { return }
+
+            if foundExactOnHub {
+                self.appendLog("📦 已自动锁定最新可用权重：\(resolvedRepo) / \(resolvedFileName)")
+            }
+
+            guard let primaryURL = spec.downloadURL(using: mirror, overrideRepoID: resolvedRepo, overrideFileName: resolvedPath) else {
+                self.downloadErrors[spec.id] = "无效的模型下载链接"
+                self.downloadTasks.removeValue(forKey: spec.id)
+                self.activeDownloads.removeValue(forKey: spec.id)
+                return
+            }
+            let fallbackURL = spec.downloadURL(using: fallbackMirror, overrideRepoID: resolvedRepo, overrideFileName: resolvedPath)
+
+            await self.runDownloadPipeline(
+                taskID: spec.id,
+                remoteURL: primaryURL,
+                destinationFileName: resolvedFileName,
+                fallbackURL: fallbackURL
+            )
+        }
+        downloadTasks[spec.id] = task
     }
 
     /// 支持用户粘贴任意自定义开源 GGUF 直链下载
@@ -216,7 +498,7 @@ public final class LocalLLMDeploymentManager {
         refreshEnvironmentAndModels()
     }
 
-    /// 导入本地已有 .gguf 模型（创建软链接或复制到模型库，避免双倍占用磁盘则优先符号链接）
+    /// 导入本地已有 .gguf 模型（优先符号链接避免双倍占用磁盘空间）
     public func importExistingGGUF(from externalURL: URL) throws -> URL {
         try FileManager.default.createDirectory(at: modelsDirectoryURL, withIntermediateDirectories: true)
         let destURL = modelsDirectoryURL.appendingPathComponent(externalURL.lastPathComponent)
@@ -243,11 +525,7 @@ public final class LocalLLMDeploymentManager {
         fallbackURL: URL?
     ) {
         downloadErrors.removeValue(forKey: taskID)
-        let destURL = modelsDirectoryURL.appendingPathComponent(destinationFileName)
         let partURL = modelsDirectoryURL.appendingPathComponent("\(destinationFileName).part")
-
-        try? FileManager.default.createDirectory(at: modelsDirectoryURL, withIntermediateDirectories: true)
-
         let existingBytes: Int64 = {
             if let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
                let size = attrs[.size] as? Int64 {
@@ -262,65 +540,83 @@ public final class LocalLLMDeploymentManager {
             totalBytes: 0,
             speedBytesPerSec: 0
         )
-        appendLog("⬇️ 开始下载模型 \(destinationFileName)（源：\(remoteURL.host ?? "")）")
 
         let task = Task { [weak self] in
             guard let self else { return }
-            let primaryOutcome = await Self.performResumableDownload(
+            await self.runDownloadPipeline(
                 taskID: taskID,
-                url: remoteURL,
-                partURL: partURL,
-                destURL: destURL
-            ) { progress in
-                await MainActor.run {
-                    self.activeDownloads[taskID] = progress
-                }
-            }
+                remoteURL: remoteURL,
+                destinationFileName: destinationFileName,
+                fallbackURL: fallbackURL
+            )
+        }
+        downloadTasks[taskID] = task
+    }
 
-            if Task.isCancelled { return }
+    private func runDownloadPipeline(
+        taskID: String,
+        remoteURL: URL,
+        destinationFileName: String,
+        fallbackURL: URL?
+    ) async {
+        let destURL = modelsDirectoryURL.appendingPathComponent(destinationFileName)
+        let partURL = modelsDirectoryURL.appendingPathComponent("\(destinationFileName).part")
+        try? FileManager.default.createDirectory(at: modelsDirectoryURL, withIntermediateDirectories: true)
 
-            switch primaryOutcome {
-            case .success:
-                self.downloadTasks.removeValue(forKey: taskID)
-                self.activeDownloads.removeValue(forKey: taskID)
-                self.refreshEnvironmentAndModels()
-                self.appendLog("✅ 模型下载完成：\(destinationFileName)")
+        appendLog("⬇️ 开始下载模型 \(destinationFileName)（源：\(remoteURL.host ?? "")）")
 
-            case .failure(let primaryErr):
-                if let fallbackURL, !Task.isCancelled {
-                    self.appendLog("⚠️ 主镜像源下载受阻（\(primaryErr.localizedDescription)），自动切换备用源重试...")
-                    let fallbackOutcome = await Self.performResumableDownload(
-                        taskID: taskID,
-                        url: fallbackURL,
-                        partURL: partURL,
-                        destURL: destURL
-                    ) { progress in
-                        await MainActor.run {
-                            self.activeDownloads[taskID] = progress
-                        }
-                    }
-                    if Task.isCancelled { return }
-                    switch fallbackOutcome {
-                    case .success:
-                        self.downloadTasks.removeValue(forKey: taskID)
-                        self.activeDownloads.removeValue(forKey: taskID)
-                        self.refreshEnvironmentAndModels()
-                        self.appendLog("✅ 备用源模型下载完成：\(destinationFileName)")
-                        return
-                    case .failure(let secondErr):
-                        self.downloadErrors[taskID] = secondErr.localizedDescription
-                        self.appendLog("❌ 下载失败：\(secondErr.localizedDescription)")
-                    }
-                } else {
-                    self.downloadErrors[taskID] = primaryErr.localizedDescription
-                    self.appendLog("❌ 下载失败：\(primaryErr.localizedDescription)")
-                }
-                self.downloadTasks.removeValue(forKey: taskID)
-                self.activeDownloads.removeValue(forKey: taskID)
+        let primaryOutcome = await Self.performResumableDownload(
+            taskID: taskID,
+            url: remoteURL,
+            partURL: partURL,
+            destURL: destURL
+        ) { progress in
+            await MainActor.run {
+                self.activeDownloads[taskID] = progress
             }
         }
 
-        downloadTasks[taskID] = task
+        if Task.isCancelled { return }
+
+        switch primaryOutcome {
+        case .success:
+            downloadTasks.removeValue(forKey: taskID)
+            activeDownloads.removeValue(forKey: taskID)
+            refreshEnvironmentAndModels()
+            appendLog("✅ 模型下载完成：\(destinationFileName)")
+
+        case .failure(let primaryErr):
+            if let fallbackURL, !Task.isCancelled {
+                appendLog("⚠️ 主镜像源下载受阻（\(primaryErr.localizedDescription)），自动切换备用源重试...")
+                let fallbackOutcome = await Self.performResumableDownload(
+                    taskID: taskID,
+                    url: fallbackURL,
+                    partURL: partURL,
+                    destURL: destURL
+                ) { progress in
+                    await MainActor.run {
+                        self.activeDownloads[taskID] = progress
+                    }
+                }
+                if Task.isCancelled { return }
+                switch fallbackOutcome {
+                case .success:
+                    downloadTasks.removeValue(forKey: taskID)
+                    activeDownloads.removeValue(forKey: taskID)
+                    refreshEnvironmentAndModels()
+                    appendLog("✅ 备用源模型下载完成：\(destinationFileName)")
+                    return
+                case .failure(let secondErr):
+                    downloadErrors[taskID] = secondErr.localizedDescription
+                    appendLog("❌ 下载失败：\(secondErr.localizedDescription)")
+                }
+            } else {
+                downloadErrors[taskID] = primaryErr.localizedDescription
+                appendLog("❌ 下载失败：\(primaryErr.localizedDescription)")
+            }
+            downloadTasks.removeValue(forKey: taskID)
+            activeDownloads.removeValue(forKey: taskID)
+        }
     }
 
     private struct DownloadFailure: LocalizedError {
@@ -359,7 +655,6 @@ public final class LocalLLMDeploymentManager {
                 return .failure(DownloadFailure(message: "未收到有效的 HTTP 响应"))
             }
 
-            // 416 表示本地 .part 可能已满
             if http.statusCode == 416 && existingSize > 10_000_000 {
                 if FileManager.default.fileExists(atPath: destURL.path) {
                     try? FileManager.default.removeItem(at: destURL)
@@ -377,7 +672,6 @@ public final class LocalLLMDeploymentManager {
             let expectedRemaining = response.expectedContentLength > 0 ? response.expectedContentLength : 0
             let totalExpected: Int64 = expectedRemaining > 0 ? (startOffset + expectedRemaining) : 0
 
-            // 防止把小于 1MB 的错误网关 HTML 页面误存为 GGUF 模型
             if totalExpected > 0 && totalExpected < 1_000_000 {
                 return .failure(DownloadFailure(message: "远端文件体积异常（\(totalExpected) 字节），请切换镜像源重试"))
             }
@@ -441,7 +735,6 @@ public final class LocalLLMDeploymentManager {
             try handle.synchronize()
             try handle.close()
 
-            // 校验 GGUF 魔数 ("GGUF" 前4字节)
             let checkHandle = try FileHandle(forReadingFrom: partURL)
             let magicData = try checkHandle.read(upToCount: 4) ?? Data()
             try? checkHandle.close()
@@ -460,7 +753,7 @@ public final class LocalLLMDeploymentManager {
         }
     }
 
-    // MARK: - 一键本地部署与进程生命周期管理 (llama-server)
+    // MARK: - 一键本地部署与进程生命周期管理 (llama-server · Metal + Flash Attention + Jinja)
 
     public func deployAndStartModel(modelURL: URL, displayName: String, port: Int) async {
         refreshEnvironmentAndModels()
@@ -475,11 +768,10 @@ public final class LocalLLMDeploymentManager {
             return
         }
 
-        // 若已有正在运行的托管进程，先平滑停止
         stopServer()
 
         deploymentState = .starting(modelName: displayName)
-        appendLog("🚀 正在部署模型 \(displayName) (端口 \(port) · Metal GPU 全层加速)...")
+        appendLog("🚀 正在部署模型 \(displayName) (端口 \(port) · Metal GPU 全层加速 · Flash Attention · Jinja)...")
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: serverBin)
@@ -488,7 +780,9 @@ public final class LocalLLMDeploymentManager {
             "--host", "127.0.0.1",
             "--port", "\(port)",
             "-ngl", "99",
-            "-c", "4096"
+            "-fa", "on",
+            "--jinja",
+            "-c", "16384"
         ]
 
         let pipe = Pipe()
@@ -527,14 +821,14 @@ public final class LocalLLMDeploymentManager {
             return
         }
 
-        // 轮询 /health 等待模型加载至 Metal 显存完成
+        // 轮询 /health 等待模型加载至 Metal 统一内存（30B/35B 大模型放宽至 90 秒）
         let healthURL = URL(string: "http://127.0.0.1:\(port)/health")!
         let checkSession = URLSession(configuration: .ephemeral)
         defer { checkSession.finishTasksAndInvalidate() }
 
-        for _ in 0..<100 {
+        for _ in 0..<200 {
             if !proc.isRunning {
-                deploymentState = .failed(message: "llama-server 意外退出（退出码 \(proc.terminationStatus)），请检查端口占用或模型完整性。")
+                deploymentState = .failed(message: "llama-server 意外退出（退出码 \(proc.terminationStatus)），若加载最新 2026 架构模型失败，可点击「升级引擎」更新 llama.cpp。")
                 return
             }
             if let (data, resp) = try? await checkSession.data(from: healthURL),
@@ -549,7 +843,7 @@ public final class LocalLLMDeploymentManager {
             try? await Task.sleep(nanoseconds: 450_000_000)
         }
 
-        deploymentState = .failed(message: "等待模型加载超时（45秒），请查看实时日志。")
+        deploymentState = .failed(message: "等待模型加载超时（90秒），请查看实时日志。")
     }
 
     public func stopServer() {

@@ -2,6 +2,39 @@ import SwiftUI
 import AppKit
 import Quad25Core
 
+/// 界面外观主题模式（默认采用获奖金融应用标志性的深邃暗夜玻璃质感，可一键切换浅色或跟随系统）
+enum Quad25AppearanceMode: String, CaseIterable, Identifiable {
+    case obsidianDark = "obsidianDark"
+    case alabasterLight = "alabasterLight"
+    case system = "system"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .obsidianDark: return "深邃暗夜"
+        case .alabasterLight: return "纯净浅色"
+        case .system: return "跟随系统"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .obsidianDark: return "moon.stars.fill"
+        case .alabasterLight: return "sun.max.fill"
+        case .system: return "circle.lefthalf.filled"
+        }
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .obsidianDark: return .dark
+        case .alabasterLight: return .light
+        case .system: return nil
+        }
+    }
+}
+
 /// 跨窗口与菜单栏的导航与生命周期协调器
 @MainActor
 @Observable
@@ -20,10 +53,20 @@ final class AppCoordinator {
         var title: String {
             switch self {
             case .dashboard: return "四象限总览"
-            case .holdings: return "持仓配置"
-            case .rebalanceTools: return "调仓与试算工具"
-            case .aiAdvisor: return "本地 AI 顾问"
-            case .settingsAndRules: return "策略法则与设置"
+            case .holdings: return "资产配置"
+            case .rebalanceTools: return "调仓与试算"
+            case .aiAdvisor: return "AI 投研室"
+            case .settingsAndRules: return "法则与设置"
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .dashboard: return "全景监控与漂移轨迹"
+            case .holdings: return "4 × 25% 多币种标的"
+            case .rebalanceTools: return "第 11 章防火墙实操"
+            case .aiAdvisor: return "本地开源模型推理"
+            case .settingsAndRules: return "巡检通知与 16 条铁律"
             }
         }
 
@@ -32,8 +75,8 @@ final class AppCoordinator {
             case .dashboard: return "square.grid.2x2.fill"
             case .holdings: return "briefcase.fill"
             case .rebalanceTools: return "slider.horizontal.3"
-            case .aiAdvisor: return "cpu.fill"
-            case .settingsAndRules: return "gearshape.fill"
+            case .aiAdvisor: return "sparkles.rectangle.stack.fill"
+            case .settingsAndRules: return "shield.lefthalf.filled.badge.checkmark"
             }
         }
     }
@@ -52,7 +95,7 @@ final class AppCoordinator {
         NSApp.setActivationPolicy(.regular)
         openWindow(id: "main-window")
         NSApp.activate(ignoringOtherApps: true)
-        for window in NSApp.windows where window.identifier?.rawValue.contains("main-window") == true || window.title.contains("Quad25") {
+        for window in NSApp.windows where window.identifier?.rawValue.contains("main-window") == true || window.title.contains("Quad25") || window.canBecomeMain {
             window.makeKeyAndOrderFront(nil)
         }
     }
@@ -74,7 +117,7 @@ final class AppCoordinator {
     }
 }
 
-/// AppKit 生命周期代理：确保关闭主窗口或按 ⌘Q 时可优雅退居 macOS 顶部通知栏（菜单栏）长驻运行
+/// AppKit 生命周期代理：优雅实现无边框沉浸式玻璃窗口与右上角菜单栏长驻
 final class Quad25AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -107,7 +150,6 @@ final class Quad25AppDelegate: NSObject, NSApplicationDelegate {
                 return .terminateNow
             }
             if coordinator.viewModel.settings.interceptQuitToMenuBar {
-                // 若当前仍有主窗口可见，则将其收起到顶部菜单栏后台常驻
                 let visibleMainWindows = NSApp.windows.filter { $0.isVisible && $0.canBecomeMain }
                 if !visibleMainWindows.isEmpty || NSApp.activationPolicy() == .regular {
                     coordinator.hideToMenuBar()
@@ -140,13 +182,20 @@ final class Quad25AppDelegate: NSObject, NSApplicationDelegate {
 struct Quad25MacApp: App {
     @NSApplicationDelegateAdaptor(Quad25AppDelegate.self) private var appDelegate
     @State private var coordinator = AppCoordinator.shared
+    @AppStorage("quad25.appearanceMode") private var appearanceRaw: String = Quad25AppearanceMode.obsidianDark.rawValue
+
+    private var appearanceMode: Quad25AppearanceMode {
+        Quad25AppearanceMode(rawValue: appearanceRaw) ?? .obsidianDark
+    }
 
     var body: some Scene {
         Window("Quad25 — 哈利·布朗永久投资组合", id: "main-window") {
             MainWorkspaceView(coordinator: coordinator)
-                .frame(minWidth: 1020, minHeight: 680)
+                .frame(minWidth: 1080, minHeight: 720)
+                .preferredColorScheme(appearanceMode.preferredColorScheme)
         }
-        .defaultSize(width: 1160, height: 780)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1240, height: 820)
         .commands {
             CommandGroup(replacing: .appTermination) {
                 Button("收起到顶部通知栏常驻") {
@@ -163,9 +212,10 @@ struct Quad25MacApp: App {
             }
         }
 
-        // macOS 右上角菜单栏（状态通知栏）常驻入口
+        // macOS 右上角菜单栏（状态通知栏）常驻微件
         MenuBarExtra {
             MenuBarResidentView(coordinator: coordinator)
+                .preferredColorScheme(appearanceMode.preferredColorScheme)
         } label: {
             MenuBarLabelView(viewModel: coordinator.viewModel)
         }
@@ -179,11 +229,11 @@ struct MenuBarLabelView: View {
 
     var body: some View {
         let eval = viewModel.evaluation
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             Image(systemName: iconName(for: eval.overallStatus))
             if viewModel.settings.showStatusTextInMenuBar {
                 Text("Q25 · \(eval.overallStatus.menuBarShortText)")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
             }
         }
     }
@@ -191,7 +241,7 @@ struct MenuBarLabelView: View {
     private func iconName(for status: PortfolioFirewallStatus) -> String {
         switch status {
         case .empty:
-            return "chart.pie"
+            return "circle.grid.2x2"
         case .healthy:
             return "shield.checkered"
         case .approachingBand:

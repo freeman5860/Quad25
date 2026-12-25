@@ -171,10 +171,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         llmBackendMode: LLMBackendMode = .managedLocalModel,
         preferredMirrorForModels: ModelDownloadMirror = .hfMirror,
         localServerPort: Int = 18425,
-        selectedManagedModelID: String = "qwen2.5-3b-instruct-q4_k_m",
+        selectedManagedModelID: String = "qwen3.5-9b-q4_k_m",
         customGGUFPath: String = "",
         externalLLMEndpoint: String = "http://127.0.0.1:11434/v1",
-        externalLLMModelName: String = "qwen2.5:7b",
+        externalLLMModelName: String = "qwen3.5:9b",
         lastAnnualReviewDate: Date? = nil
     ) {
         self.baseCurrency = baseCurrency

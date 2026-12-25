@@ -452,7 +452,7 @@ public final class PortfolioViewModel {
                     domain: "Quad25LLM",
                     code: 404,
                     userInfo: [
-                        NSLocalizedDescriptionKey: "尚未下载本地开源大模型。请先在「本地模型部署中心」一键下载任一开源模型（如 Qwen 2.5 3B），或切换至外部 Ollama/LM Studio 接口。"
+                        NSLocalizedDescriptionKey: "尚未下载本地开源大模型。请先在「模型下载与部署中心」一键下载任一 2026 开源前沿模型（如 Qwen4 35B-A3B、Muse Glimmer 1.5 30B、Qwen3.5 9B 或在线检索其它 GGUF），或切换至外部 Ollama/LM Studio 接口。"
                     ]
                 )
             }
